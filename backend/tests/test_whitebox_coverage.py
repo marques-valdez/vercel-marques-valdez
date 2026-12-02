@@ -1825,7 +1825,10 @@ async def test_adv_iter2_agent_type_error_tool_and_empty_stream_fallback(
             )
         ]
     )
-    assert '"type":"data-telemetry"' in zero_raw
+    # A model that returns nothing, with no tool result to summarize, ends the turn
+    # with a plain retryable message instead of a silent empty answer.
+    assert "The AI model returned no answer" in zero_raw
+    assert '"type":"data-telemetry"' not in zero_raw
     assert zero_raw.endswith("data: [DONE]\n\n")
 
     step_box = [0]

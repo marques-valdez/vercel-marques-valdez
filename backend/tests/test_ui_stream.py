@@ -69,6 +69,8 @@ EXPECTED_TELEMETRY_KEYS = {
     "costUsd",
     "baselineCostUsd",
     "latencyMs",
+    "toolChosenBy",
+    "summarySource",
 }
 
 
@@ -378,14 +380,10 @@ def test_router_tier_hint_keyword_and_env_overrides(
     assert by_card_fast.routed_by == "card"
     assert DEFAULT_FAST_MODELS == (
         "nvidia/nemotron-3.5-lightning-free",
-        "reflection/beam-free",
+        "recursive/flint-v1.0",
         "stealth/glyph-cluster",
     )
-    assert DEFAULT_REASONING_MODELS == (
-        "reflection/beam-free",
-        "humansand/ampersand-v0.1",
-        "recursive/flint-v1.0",
-    )
+    assert DEFAULT_REASONING_MODELS == DEFAULT_FAST_MODELS
     assert by_card_fast.primary_model == DEFAULT_FAST_MODELS[0]
     assert by_card_fast.fallback_models == DEFAULT_FAST_MODELS[1:]
     assert by_card_fast.baseline_model == DEFAULT_REASONING_MODELS[0]

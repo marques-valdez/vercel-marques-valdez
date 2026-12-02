@@ -236,6 +236,7 @@ export function WorkspaceClient({
     initialRemix?.tierHint ?? null,
   );
   const lastUserPromptRef = useRef<string>('');
+  const lastPlaybookIdRef = useRef<string | null>(null);
 
   const loadTwin = useCallback(async () => {
     setTwinError(null);
@@ -377,6 +378,7 @@ export function WorkspaceClient({
             let frameSeq = 0;
             let sawTerminalFrame = false;
             let sawErrorFrame = false;
+            let sawToolOutput = false;
             let lastErrorText = '';
 
             const pushFrame = (rawData: string) => {
@@ -397,6 +399,8 @@ export function WorkspaceClient({
                     }
                     if (frameType === 'finish') {
                       sawTerminalFrame = true;
+                    } else if (frameType === 'tool-output-available') {
+                      sawToolOutput = true;
                     } else if (frameType === 'error') {
                       sawErrorFrame = true;
                       if (typeof parsedObj.errorText === 'string') {
@@ -463,7 +467,18 @@ export function WorkspaceClient({
                 }
               }
               if (!userStoppedRef.current) {
-                if (sawErrorFrame && lastErrorText) {
+                if (sawErrorFrame && lastErrorText && sawToolOutput) {
+                  // The result card rendered; only the written summary is missing.
+                  setBackendAlert({
+                    id: `sse-summary-${Date.now()}`,
+                    severity: 'warning',
+                    title: 'SUMMARY DID NOT FINISH',
+                    message:
+                      'The results above are complete. The written summary did not finish in time; retry to get it.',
+                    technicalDetail: `SSE error frame after tool output: ${lastErrorText}`,
+                    retryable: true,
+                  });
+                } else if (sawErrorFrame && lastErrorText) {
                   setBackendAlert({
                     id: `sse-error-${Date.now()}`,
                     severity: 'error',
@@ -505,6 +520,16 @@ export function WorkspaceClient({
               : trigger === 'regenerate-message'
                 ? lastTierHintRef.current
                 : null;
+          // A starter-playbook click names its playbook so the backend can run that
+          // playbook's tool before any model call. Retries of that turn keep the ID;
+          // any other message clears it.
+          const resolvedPlaybookId =
+            typeof perCallBody.playbookId === 'string'
+              ? perCallBody.playbookId
+              : trigger === 'regenerate-message'
+                ? lastPlaybookIdRef.current
+                : null;
+          lastPlaybookIdRef.current = resolvedPlaybookId;
 
           // Bound history to 30 messages starting on a user turn to match
           // `backend/app/ui_messages.py`'s `MAX_MESSAGES` contract and prevent
@@ -529,6 +554,7 @@ export function WorkspaceClient({
               injectFailure: architectModeRef.current && injectFailureRef.current,
               ...perCallBody,
               tierHint: resolvedTierHint ?? null,
+              playbookId: resolvedPlaybookId,
             },
           };
         },
@@ -709,14 +735,17 @@ export function WorkspaceClient({
       setHighlightedPlaybookId(playbook.id);
       setShareSlug(playbook.id);
       lastTierHintRef.current = playbook.tierHint;
-      lastUserPromptRef.current = playbook.prompt;
+      lastUserPromptRef.current = playbook.title;
       setPrimedTierHint(null);
       setPlaybooksExpanded(false);
       setInput('');
+      // The chat shows the playbook's name, not a long canned prompt the user never
+      // typed. `playbookId` tells the backend which tool to run first.
       void sendMessage(
-        { text: playbook.prompt },
+        { text: playbook.title },
         {
           body: {
+            playbookId: playbook.id,
             tierHint: playbook.tierHint,
             twinMutations: readStoredMutations(),
             injectFailure: architectModeRef.current && injectFailureRef.current,

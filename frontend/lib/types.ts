@@ -284,7 +284,12 @@ export interface TelemetryData {
   routerModel?: string;
   primaryModel: string;
   servedModel: string;
-  failover: 'none' | 'gateway' | 'simulated';
+  failover: 'none' | 'gateway' | 'simulated' | 'retry';
+  /** Who picked the tool: the model, or a starter playbook's fixed mapping. */
+  toolChosenBy?: 'model' | 'playbook';
+  /** `fallback` when the summary was written by code because no model answered in time. */
+  summarySource?: 'model' | 'fallback';
+  modelFailure?: 'credits' | 'rate_limited' | 'timeout' | 'unavailable' | 'empty';
   inputTokens: number;
   cachedTokens: number;
   outputTokens: number;

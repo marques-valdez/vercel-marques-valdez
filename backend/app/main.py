@@ -48,7 +48,7 @@ from pydantic import (
 )
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
-from app.agent import build_agent_graph
+from app.agent import build_agent_graph, normalize_playbook_id
 from app.backtest import (
     BACKTEST_MAX_DAYS,
     BACKTEST_MIN_DAYS,
@@ -67,8 +67,13 @@ from app.db import (
     save_workspace_workflows,
 )
 from app.portfolio import PortfolioOptimizeResult, optimize_portfolio
-from app.pricing import get_pricing_source
-from app.router import TierName, route_turn, route_turn_async
+from app.pricing import ensure_model_prices_loaded, get_pricing_source
+from app.router import (
+    TierName,
+    describe_skipped_models,
+    route_turn,
+    route_turn_async,
+)
 from app.sandbox_runner import (
     ChannelTrendsResponse,
     SandboxQueryResult,
@@ -256,6 +261,7 @@ class HealthResponse(BaseModel):
     fastModels: list[str]
     reasoningModels: list[str]
     baselineModel: str
+    skippedModels: list[dict[str, str]] = Field(default_factory=list)
     serviceTopology: dict[str, str]
 
 
@@ -408,6 +414,7 @@ class ChatRequest(BaseModel):
     twinMutations: MutationList = Field(default_factory=list)
     tierHint: TierName | None = None
     injectFailure: bool = False
+    playbookId: str | None = Field(default=None, max_length=64)
 
     _converted: ConvertedConversation | None = PrivateAttr(default=None)
 
@@ -466,6 +473,9 @@ async def handle_pydantic_validation_error(
 
 @app.get("/api/agent/health", response_model=HealthResponse)
 async def health_endpoint() -> HealthResponse:
+    # Loads the gateway catalog (cached for an hour) so the model lists below reflect
+    # what is actually usable, and skipped models are reported with a reason.
+    await ensure_model_prices_loaded()
     fast_route = route_turn("", tier_hint="fast")
     reasoning_route = route_turn("", tier_hint="reasoning")
     db_configured = is_database_configured()
@@ -482,6 +492,7 @@ async def health_endpoint() -> HealthResponse:
         fastModels=[fast_route.primary_model, *fast_route.fallback_models],
         reasoningModels=[reasoning_route.primary_model, *reasoning_route.fallback_models],
         baselineModel=reasoning_route.baseline_model,
+        skippedModels=describe_skipped_models(),
         serviceTopology={
             "frontend": "Next.js App Router",
             "rewrite": "/api/agent/*",
@@ -787,6 +798,10 @@ async def chat_endpoint(
     conv = payload.converted_conversation
     twin_state = compute_twin_state(payload.twinMutations)
     custom_factory = getattr(request.app.state, "model_factory", None)
+    if custom_factory is None:
+        # Refresh the cached gateway catalog before routing so models that were
+        # withdrawn or became paid are skipped for this turn.
+        await ensure_model_prices_loaded()
     use_semantic_router = custom_factory is None or bool(
         getattr(request.app.state, "enable_semantic_router", False)
     )
@@ -809,6 +824,7 @@ async def chat_endpoint(
         twin_state=twin_state,
         inject_failure=payload.injectFailure,
         model_factory=custom_factory,
+        playbook_id=normalize_playbook_id(payload.playbookId),
     )
     initial_state = {
         "messages": conv.langchain_messages,

@@ -3889,7 +3889,9 @@ textarea {
 
 .health-chip-btn {
   cursor: pointer;
-  font: inherit;
+  /* Inherit the typeface only; `font: inherit` also reset the chip's size and weight,
+     which made clickable chips larger than the rest of the strip. */
+  font-family: inherit;
   transition: border-color 120ms ease, background-color 120ms ease;
 }
 
@@ -3973,6 +3975,7 @@ textarea {
 }
 
 .trend-delta-pill {
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   gap: 0.1875rem;
@@ -4845,4 +4848,10 @@ textarea {
   .portfolio-plan-card {
     transition: none;
   }
+}
+
+/* Budget card: forecast detail sits behind a one-line summary so the proposal and
+   its approve button stay near the top of the card. */
+.forecast-drawer > .forecast-band {
+  margin-top: 0.5rem;
 }

@@ -46,17 +46,26 @@ DEFAULT_DECISION_FALLBACK_MODELS: Final[tuple[str, ...]] = ("liquid/d1",)
 DEFAULT_SEMANTIC_ROUTER_TIMEOUT_SECONDS: Final[float] = 1.5
 DECISION_MIN_CONFIDENCE: Final[float] = 0.60
 
+# Free-tier defaults, checked against the AI Gateway catalog on 2026-12-02. Both tiers
+# lead with the one free model measured at about 3 s per call in production; the tiers
+# keep separate lists so paid deployments can still point them at different models.
 DEFAULT_FAST_MODELS: Final[tuple[str, ...]] = (
     "nvidia/nemotron-3.5-lightning-free",
-    "reflection/beam-free",
+    "recursive/flint-v1.0",
     "stealth/glyph-cluster",
 )
 
 DEFAULT_REASONING_MODELS: Final[tuple[str, ...]] = (
-    "reflection/beam-free",
-    "humansand/ampersand-v0.1",
+    "nvidia/nemotron-3.5-lightning-free",
     "recursive/flint-v1.0",
+    "stealth/glyph-cluster",
 )
+
+ALLOW_PAID_MODELS_ENV: Final[str] = "RELAY_ALLOW_PAID_MODELS"
+
+# model id -> True when the catalog lists it at zero input and output price.
+# None until pricing.py has fetched the catalog at least once.
+_catalog_is_free: dict[str, bool] | None = None
 
 REASONING_KEYWORD_RE: Final[re.Pattern[str]] = re.compile(
     r"realloc|budget|shift|strategy|plan|workflow|schedule|guardrail",
@@ -118,11 +127,61 @@ def _parse_model_list(env_var: str, default: tuple[str, ...]) -> tuple[str, ...]
     return parsed if parsed else default
 
 
-def get_tier_models(tier: TierName) -> tuple[str, ...]:
-    """Return primary + fallback model IDs for the requested tier."""
+def update_model_catalog(is_free_by_model: Mapping[str, bool] | None) -> None:
+    """Record which model IDs the gateway catalog lists, and which are free.
+
+    Called by pricing.py after each catalog fetch (and with None on reset).
+    """
+    global _catalog_is_free
+    _catalog_is_free = dict(is_free_by_model) if is_free_by_model is not None else None
+
+
+def are_paid_models_allowed() -> bool:
+    return os.getenv(ALLOW_PAID_MODELS_ENV, "").strip().lower() in {"1", "true", "yes"}
+
+
+def get_configured_tier_models(tier: TierName) -> tuple[str, ...]:
+    """Return the configured model IDs for a tier before any catalog filtering."""
     if tier == "reasoning":
         return _parse_model_list("REASONING_MODELS", DEFAULT_REASONING_MODELS)
     return _parse_model_list("FAST_MODELS", DEFAULT_FAST_MODELS)
+
+
+def _skip_reason(model_id: str) -> str | None:
+    catalog = _catalog_is_free
+    if catalog is None:
+        return None
+    if model_id not in catalog:
+        return "not in the gateway catalog"
+    if not catalog[model_id] and not are_paid_models_allowed():
+        return "paid model on a free-only deployment"
+    return None
+
+
+def get_tier_models(tier: TierName) -> tuple[str, ...]:
+    """Return primary + fallback model IDs for a tier, skipping unusable ones.
+
+    A model is skipped when the gateway catalog no longer lists it, or lists it as
+    paid while this deployment is free-only. Free-tier IDs get withdrawn or repriced
+    without notice; trying them first costs a failed attempt on every call. If the
+    catalog is unknown, or filtering would leave nothing, the configured list is used.
+    """
+    configured = get_configured_tier_models(tier)
+    usable = tuple(model for model in configured if _skip_reason(model) is None)
+    return usable if usable else configured
+
+
+def describe_skipped_models() -> list[dict[str, str]]:
+    """List configured models currently being skipped, with the reason for each."""
+    skipped: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for tier in ("fast", "reasoning"):
+        for model in get_configured_tier_models(tier):  # type: ignore[arg-type]
+            reason = _skip_reason(model)
+            if reason is not None and model not in seen:
+                seen.add(model)
+                skipped.append({"model": model, "reason": reason})
+    return skipped
 
 
 def get_reasoning_baseline_model() -> str:

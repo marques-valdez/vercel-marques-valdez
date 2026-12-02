@@ -21,7 +21,12 @@ import weakref
 
 import httpx
 
-from app.router import DEFAULT_FAST_MODELS, DEFAULT_REASONING_MODELS, get_reasoning_baseline_model
+from app.router import (
+    DEFAULT_FAST_MODELS,
+    DEFAULT_REASONING_MODELS,
+    get_reasoning_baseline_model,
+    update_model_catalog,
+)
 
 MODELS_ENDPOINT: Final[str] = "https://ai-gateway.vercel.sh/v1/models"
 PINNED_PRICING_SOURCE: Final[Literal["pinned-2026-11-17"]] = "pinned-2026-11-17"
@@ -174,6 +179,7 @@ def reset_pricing_cache() -> None:
         _live_prices = None
         _fetched_at = None
         _loop_locks.clear()
+    update_model_catalog(None)
 
 
 async def ensure_model_prices_loaded() -> PricingSource:
@@ -217,6 +223,14 @@ async def ensure_model_prices_loaded() -> PricingSource:
                     if loaded is not None:
                         _live_prices = loaded
                     _fetched_at = time.monotonic()
+                if loaded is not None:
+                    update_model_catalog(
+                        {
+                            model_id: price.input_per_token == 0.0
+                            and price.output_per_token == 0.0
+                            for model_id, price in loaded.items()
+                        }
+                    )
 
     return get_pricing_source()
 

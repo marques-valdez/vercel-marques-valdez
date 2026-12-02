@@ -25,8 +25,13 @@ export function TelemetryStrip({ entries, onOpenFinOps }: TelemetryStripProps) {
   const first = entries[0];
   const last = entries[entries.length - 1];
   const failoverEntry = entries.find(
-    (entry) => entry.failover === 'gateway' || entry.failover === 'simulated',
+    (entry) =>
+      entry.failover === 'gateway' ||
+      entry.failover === 'simulated' ||
+      entry.failover === 'retry',
   );
+  const toolChosenByPlaybook = entries.some((entry) => entry.toolChosenBy === 'playbook');
+  const fallbackEntry = entries.find((entry) => entry.summarySource === 'fallback');
 
   const totalInputTokens = entries.reduce((sum, item) => sum + item.inputTokens, 0);
   const totalCachedTokens = entries.reduce((sum, item) => sum + item.cachedTokens, 0);
@@ -74,6 +79,34 @@ export function TelemetryStrip({ entries, onOpenFinOps }: TelemetryStripProps) {
       </span>
       <span className="telemetry-sep" aria-hidden="true">·</span>
       <span className="telemetry-item">{`$${totalCostUsd.toFixed(4)}`}</span>
+      {toolChosenByPlaybook ? (
+        <>
+          <span className="telemetry-sep" aria-hidden="true">·</span>
+          <span
+            className="telemetry-item"
+            data-testid="telemetry-tool-chosen-by"
+            title="Starter playbooks run one fixed tool first; no model chose it."
+          >
+            tool chosen by: playbook
+          </span>
+        </>
+      ) : null}
+      {fallbackEntry ? (
+        <span
+          className="telemetry-failover telemetry-failover-amber"
+          data-testid="telemetry-fallback-summary-badge"
+        >
+          {`Summary written by code · model ${fallbackEntry.modelFailure ?? 'unavailable'}`}
+        </span>
+      ) : null}
+      {failoverMode === 'retry' ? (
+        <span
+          className="telemetry-failover telemetry-failover-amber"
+          data-testid="telemetry-failover-badge"
+        >
+          {`First model failed · app-level retry → ${displayedModel}`}
+        </span>
+      ) : null}
 
       {failoverMode === 'gateway' ? (
         <span
@@ -109,7 +142,7 @@ export function TelemetryStrip({ entries, onOpenFinOps }: TelemetryStripProps) {
           className="telemetry-waterfall mono-text tabular-nums"
           data-testid="telemetry-waterfall"
         >
-          <span>{`1. ${failoverEntry.primaryModel} (HTTP 503)`}</span>
+          <span>{`1. ${failoverEntry.primaryModel} (${failoverMode === 'simulated' ? 'HTTP 503' : 'failed'})`}</span>
           <span aria-hidden="true">{' -> '}</span>
           <strong>
             {`2. ${failoverEntry.servedModel} (200 OK · ${Math.round(failoverEntry.latencyMs).toLocaleString('en-US')} ms)`}

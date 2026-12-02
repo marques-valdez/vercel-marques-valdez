@@ -16,8 +16,10 @@ export function loadUiStreamSource(): string {
 
   for (const candidatePath of candidates) {
     try {
-      if (fs.existsSync(candidatePath)) {
-        return fs.readFileSync(candidatePath, 'utf8');
+      // The path is outside this package, so the bundler is told not to trace it;
+      // `outputFileTracingIncludes` in next.config.mjs ships exactly this one file.
+      if (fs.existsSync(/*turbopackIgnore: true*/ candidatePath)) {
+        return fs.readFileSync(/*turbopackIgnore: true*/ candidatePath, 'utf8');
       }
     } catch {
       // Try next candidate path

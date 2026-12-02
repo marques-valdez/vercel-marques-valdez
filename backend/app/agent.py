@@ -27,6 +27,7 @@ Key design choices:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,7 @@ from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
     BaseMessage,
+    HumanMessage,
     SystemMessage,
     ToolMessage,
 )
@@ -53,6 +55,7 @@ from pydantic import ValidationError
 
 from app.pricing import compute_turn_costs, ensure_model_prices_loaded
 from app.router import RouteDecision
+from app.summaries import build_fallback_summary
 from app.tools import build_agent_tools
 from app.twin import DerivedTwinState, Mutation, compute_twin_state
 
@@ -60,7 +63,100 @@ AI_GATEWAY_BASE_URL: Final[str] = "https://ai-gateway.vercel.sh/v1"
 MAX_MODEL_CALLS: Final[int] = 6
 MAX_OUTPUT_TOKENS: Final[int] = 2048
 
-FailoverMode = Literal["none", "gateway", "simulated"]
+# Time budgets (seconds). The HTTP stream is cut at 55 s (ui_stream.py); these keep a
+# turn well inside that and make sure it ends with an answer instead of a timeout.
+TURN_BUDGET_SECONDS: Final[float] = 45.0
+MIN_SECONDS_FOR_MODEL_CALL: Final[float] = 6.0
+FIRST_OUTPUT_DEADLINE_SECONDS: Final[float] = 18.0
+MODEL_CALL_DEADLINE_SECONDS: Final[float] = 30.0
+PLAYBOOK_SUMMARY_FIRST_OUTPUT_SECONDS: Final[float] = 12.0
+PLAYBOOK_SUMMARY_DEADLINE_SECONDS: Final[float] = 20.0
+PLAYBOOK_SUMMARY_MAX_TOKENS: Final[int] = 900
+MAX_MODEL_ATTEMPTS_PER_CALL: Final[int] = 2
+
+FALLBACK_SERVED_MODEL: Final[str] = "none (summary written by code)"
+
+# Starter playbooks map to exactly one tool, so a click runs that tool first and only
+# asks a model to write the summary. Free-typed prompts never take this path.
+PLAYBOOK_IDS: Final[tuple[str, ...]] = (
+    "creative-404-guard",
+    "cross-channel-roas",
+    "paid-social-reallocation",
+    "daily-pacing-guardrail",
+)
+_SOCIAL_CHANNEL_IDS: Final[frozenset[str]] = frozenset({"linkedin_ads", "meta_ads"})
+_SEARCH_CHANNEL_IDS: Final[frozenset[str]] = frozenset({"google_ads"})
+
+
+def normalize_playbook_id(raw: Any) -> str | None:
+    """Return a known starter playbook ID, or None for anything else."""
+    return raw if isinstance(raw, str) and raw in PLAYBOOK_IDS else None
+
+
+def resolve_playbook_tool_call(
+    playbook_id: str,
+    state: DerivedTwinState,
+) -> tuple[str, dict[str, Any]]:
+    """Return the tool name and arguments a starter playbook always runs."""
+    if playbook_id == "creative-404-guard":
+        return "audit_campaign_hygiene", {}
+    if playbook_id == "cross-channel-roas":
+        return "analyze_in_sandbox", {"template_id": "channel_roas_summary"}
+    if playbook_id == "daily-pacing-guardrail":
+        return "compile_workflow", {"template": "daily-pacing-guardrail", "threshold": 15}
+    if playbook_id == "paid-social-reallocation":
+        social = [
+            c for c in state.campaigns
+            if c.channelId in _SOCIAL_CHANNEL_IDS and c.dailyBudget > 0
+        ]
+        search = [c for c in state.campaigns if c.channelId in _SEARCH_CHANNEL_IDS]
+        args: dict[str, Any] = {}
+        if social and search:
+            args["from_campaign"] = min(social, key=lambda c: (c.roas, c.campaignId)).campaignId
+            args["to_campaign"] = max(search, key=lambda c: (c.roas, c.campaignId)).campaignId
+        return "propose_budget_reallocation", args
+    raise ValueError(f"Unknown playbook {playbook_id!r}")
+
+
+def classify_model_error(exc: BaseException) -> str:
+    """Map a model-call exception to a short reason used in messages and telemetry."""
+    status = getattr(exc, "status_code", None)
+    if status in (402, 403):
+        return "credits"
+    if status == 429:
+        return "rate_limited"
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return "timeout"
+    return "unavailable"
+
+
+_MODEL_FAILURE_MESSAGES: Final[dict[str, str]] = {
+    "credits": (
+        "The AI models behind this demo are out of free quota right now. "
+        "Starter playbooks still work; please retry your question in a minute."
+    ),
+    "rate_limited": (
+        "The free AI models are rate-limited right now. "
+        "Starter playbooks still work; please retry your question in a minute."
+    ),
+    "timeout": (
+        "The AI model took too long to respond. "
+        "Starter playbooks still work; please retry your question."
+    ),
+    "unavailable": (
+        "The AI model is unavailable right now. "
+        "Starter playbooks still work; please retry your question in a minute."
+    ),
+    "empty": (
+        "The AI model returned no answer. Please retry your question."
+    ),
+}
+
+
+class _NoOutputTimeout(Exception):
+    """Raised when a model call produced no visible output before its deadline."""
+
+FailoverMode = Literal["none", "gateway", "simulated", "retry"]
 ModelFactory = Callable[[str, Sequence[str]], BaseChatModel]
 
 
@@ -291,8 +387,13 @@ def build_agent_graph(
     inject_failure: bool = False,
     data_dir: Path | None = None,
     model_factory: ModelFactory | None = None,
+    playbook_id: str | None = None,
 ) -> Any:
-    """Compile a stateless per-request LangGraph tool-calling agent (checkpointer=None)."""
+    """Compile a stateless per-request LangGraph tool-calling agent (checkpointer=None).
+
+    With `playbook_id` set, the graph starts at a `playbook` node that issues the
+    playbook's fixed tool call, so the result card streams before any model runs.
+    """
     derived_state = (
         twin_state
         if twin_state is not None
@@ -304,6 +405,19 @@ def build_agent_graph(
     factory: ModelFactory = model_factory if model_factory is not None else build_model
     is_live_gateway = model_factory is None
     progress_steps: list[dict[str, str]] = []
+    active_playbook = normalize_playbook_id(playbook_id)
+    turn_clock: dict[str, float] = {}
+    # (tool name, canonical args) -> True once that exact call has returned in this turn.
+    executed_tool_keys: set[str] = set()
+    suppressed_call_ids: set[str] = set()
+    turn_tool_results: list[tuple[str, Mapping[str, Any]]] = []
+
+    def _seconds_left() -> float:
+        started = turn_clock.setdefault("t0", time.monotonic())
+        return TURN_BUDGET_SECONDS - (time.monotonic() - started)
+
+    def _tool_key(name: str, args: Mapping[str, Any]) -> str:
+        return name + ":" + json.dumps(dict(args), sort_keys=True, default=str)
 
     def _snapshot_steps() -> list[dict[str, str]]:
         return [dict(step) for step in progress_steps]
@@ -342,7 +456,8 @@ def build_agent_graph(
 
         writer = get_stream_writer()
         writer({"kind": "step_start"})
-        if state["model_calls"] == 0:
+        _seconds_left()
+        if not progress_steps:
             progress_steps[:] = [
                 {
                     "id": "plan",
@@ -401,36 +516,136 @@ def build_agent_graph(
             active_fallbacks = route.fallback_models
             failover_mode = "none"
 
-        llm = factory(active_primary, active_fallbacks)
-        bound_llm = llm.bind_tools(tools)
-        prompt_messages: list[BaseMessage] = [
-            SystemMessage(content=system_prompt),
-            *state["messages"],
-        ]
+        is_playbook_summary = active_playbook is not None and bool(turn_tool_results)
+        if is_playbook_summary:
+            # The playbook's tool already ran. Hand the model the results as plain text
+            # and ask only for the summary: no tools bound, so it cannot loop.
+            history = [
+                msg for msg in state["messages"]
+                if not (isinstance(msg, ToolMessage) and str(msg.tool_call_id).startswith("pb_"))
+                and not (
+                    isinstance(msg, AIMessage)
+                    and any(str(tc.get("id", "")).startswith("pb_") for tc in (msg.tool_calls or []))
+                )
+            ]
+            results_text = json.dumps(
+                [{"tool": name, "output": output} for name, output in turn_tool_results],
+                separators=(",", ":"),
+                default=str,
+            )
+            prompt_messages: list[BaseMessage] = [
+                SystemMessage(content=system_prompt),
+                *history,
+                HumanMessage(
+                    content=(
+                        "The result card for this request is already on screen. Tool results:\n"
+                        f"{results_text}\n\n"
+                        "Write the short summary now, following the conciseness rules. "
+                        "Do not call tools."
+                    )
+                ),
+            ]
+            first_output_deadline = PLAYBOOK_SUMMARY_FIRST_OUTPUT_SECONDS
+            call_deadline = PLAYBOOK_SUMMARY_DEADLINE_SECONDS
+        else:
+            prompt_messages = [
+                SystemMessage(content=system_prompt),
+                *state["messages"],
+            ]
+            first_output_deadline = FIRST_OUTPUT_DEADLINE_SECONDS
+            call_deadline = MODEL_CALL_DEADLINE_SECONDS
 
         accumulated_chunk: AIMessageChunk | None = None
         final_ai_msg: AIMessage | None = None
         last_meta: dict[str, Any] = {}
         last_usage: Mapping[str, Any] | None = None
+        emitted_text = False
+        cut_short = False
+        failure_reason: str | None = None
 
-        async for chunk in bound_llm.astream(prompt_messages):
-            delta_text = _extract_chunk_text(getattr(chunk, "content", ""))
-            if delta_text:
-                writer({"kind": "text_delta", "delta": delta_text})
+        candidates = [active_primary, *active_fallbacks]
+        for attempt_idx in range(min(MAX_MODEL_ATTEMPTS_PER_CALL, len(candidates))):
+            seconds_left = _seconds_left()
+            if seconds_left < MIN_SECONDS_FOR_MODEL_CALL:
+                failure_reason = failure_reason or "timeout"
+                break
+            attempt_primary = candidates[attempt_idx]
+            attempt_fallbacks = tuple(candidates[attempt_idx + 1 :])
+            llm = factory(attempt_primary, attempt_fallbacks)
+            if is_playbook_summary:
+                bound_llm: Any = llm.bind(max_tokens=PLAYBOOK_SUMMARY_MAX_TOKENS)
+            else:
+                bound_llm = llm.bind_tools(tools)
 
-            chunk_meta = getattr(chunk, "response_metadata", None)
-            if isinstance(chunk_meta, Mapping) and chunk_meta:
-                last_meta.update(chunk_meta)
-            chunk_usage = getattr(chunk, "usage_metadata", None)
-            if isinstance(chunk_usage, Mapping) and chunk_usage:
-                last_usage = chunk_usage
+            accumulated_chunk = None
+            final_ai_msg = None
+            got_output = False
+            call_started = time.monotonic()
+            stream = bound_llm.astream(prompt_messages).__aiter__()
+            try:
+                while True:
+                    elapsed = time.monotonic() - call_started
+                    limit = min(call_deadline, seconds_left - 2.0)
+                    if not got_output:
+                        limit = min(limit, first_output_deadline)
+                    remaining = limit - elapsed
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError
+                    try:
+                        chunk = await asyncio.wait_for(stream.__anext__(), remaining)
+                    except StopAsyncIteration:
+                        break
 
-            if isinstance(chunk, AIMessageChunk):
-                accumulated_chunk = (
-                    chunk if accumulated_chunk is None else accumulated_chunk + chunk
-                )
-            elif isinstance(chunk, AIMessage):
-                final_ai_msg = chunk
+                    delta_text = _extract_chunk_text(getattr(chunk, "content", ""))
+                    if delta_text:
+                        got_output = True
+                        emitted_text = True
+                        writer({"kind": "text_delta", "delta": delta_text})
+                    if getattr(chunk, "tool_call_chunks", None) or getattr(chunk, "tool_calls", None):
+                        got_output = True
+
+                    chunk_meta = getattr(chunk, "response_metadata", None)
+                    if isinstance(chunk_meta, Mapping) and chunk_meta:
+                        last_meta.update(chunk_meta)
+                    chunk_usage = getattr(chunk, "usage_metadata", None)
+                    if isinstance(chunk_usage, Mapping) and chunk_usage:
+                        last_usage = chunk_usage
+
+                    if isinstance(chunk, AIMessageChunk):
+                        accumulated_chunk = (
+                            chunk if accumulated_chunk is None else accumulated_chunk + chunk
+                        )
+                    elif isinstance(chunk, AIMessage):
+                        final_ai_msg = chunk
+                failure_reason = None
+                if attempt_idx > 0 and failover_mode == "none":
+                    # This server retried on the next model after the first one failed.
+                    failover_mode = "retry"
+                active_primary = attempt_primary
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - any provider failure takes the same path
+                failure_reason = classify_model_error(exc)
+                if emitted_text and failure_reason != "timeout":
+                    # A provider error after text has streamed is reported as an error
+                    # (redacted by ui_stream), as before.
+                    raise
+                if emitted_text:
+                    # Deadline hit with text already on screen: keep it, mark it cut short.
+                    cut_short = True
+                    failure_reason = None
+                    active_primary = attempt_primary
+                    break
+                accumulated_chunk = None
+                final_ai_msg = None
+            finally:
+                closer = getattr(stream, "aclose", None)
+                if closer is not None:
+                    try:
+                        await closer()
+                    except Exception:  # noqa: BLE001
+                        pass
 
         latency_ms = max(1, round((time.perf_counter() - t0) * 1000))
 
@@ -460,7 +675,7 @@ def build_agent_graph(
             else active_primary
         )
 
-        if not inject_failure and _gateway_attempted_failover(
+        if failover_mode == "none" and not inject_failure and _gateway_attempted_failover(
             route.primary_model, served_model, merged_meta
         ):
             failover_mode = "gateway"
@@ -484,6 +699,30 @@ def build_agent_graph(
             gateway_reported_cost=merged_meta.get("gateway_cost"),
         )
 
+        answer_text = _extract_chunk_text(getattr(final_ai_msg, "content", "")).strip()
+        has_tool_calls = bool(getattr(final_ai_msg, "tool_calls", None))
+        summary_source = "model"
+        if failure_reason is None and not answer_text and not has_tool_calls and not emitted_text:
+            failure_reason = "empty"
+        if failure_reason is not None:
+            fallback_text = build_fallback_summary(turn_tool_results)
+            if fallback_text:
+                # A result card is already on screen: finish the turn with a summary
+                # written from the tool's own numbers.
+                writer({"kind": "text_delta", "delta": fallback_text})
+                final_ai_msg = AIMessage(content=fallback_text)
+                summary_source = "fallback"
+                served_model = FALLBACK_SERVED_MODEL
+                in_tokens = out_tokens = cached_tokens = 0
+                cost_usd = baseline_cost_usd = 0.0
+            else:
+                writer({"kind": "error", "errorText": _MODEL_FAILURE_MESSAGES[failure_reason]})
+                return {
+                    "messages": [AIMessage(content="")],
+                    "model_calls": state["model_calls"] + 1,
+                    "pending_telemetry": None,
+                }
+
         telemetry: dict[str, Any] = {
             "tier": route.tier,
             "routedBy": route.routed_by,
@@ -496,7 +735,11 @@ def build_agent_graph(
             "costUsd": cost_usd,
             "baselineCostUsd": baseline_cost_usd,
             "latencyMs": latency_ms,
+            "toolChosenBy": "playbook" if active_playbook is not None else "model",
+            "summarySource": summary_source,
         }
+        if failure_reason is not None:
+            telemetry["modelFailure"] = failure_reason
         if route.routing_confidence is not None:
             telemetry["routingConfidence"] = route.routing_confidence
         if route.router_model is not None:
@@ -519,6 +762,10 @@ def build_agent_graph(
                 response_metadata=merged_meta,
             )
             for tc in normalized_calls:
+                if _tool_key(tc["name"], tc["args"]) in executed_tool_keys:
+                    # Same call already answered in this turn: no second card, no rerun.
+                    suppressed_call_ids.add(tc["id"])
+                    continue
                 writer(
                     {
                         "kind": "tool_input",
@@ -536,7 +783,7 @@ def build_agent_graph(
         finish_reason = str(
             merged_meta.get("finish_reason") or merged_meta.get("stop_reason") or ""
         ).strip().lower()
-        if finish_reason in ("length", "max_tokens"):
+        if cut_short or (finish_reason in ("length", "max_tokens") and summary_source == "model"):
             writer(
                 {
                     "kind": "agent_status",
@@ -570,6 +817,8 @@ def build_agent_graph(
         for tc in tool_calls:
             cid = str(tc["id"])
             tname = str(tc["name"])
+            if cid in suppressed_call_ids:
+                continue
             _insert_tool_step(
                 f"tool:{cid}",
                 _TOOL_STEP_TITLES.get(tname, tname.replace("_", " ").capitalize()),
@@ -580,6 +829,23 @@ def build_agent_graph(
             tool_name = str(tc["name"])
             step_id = f"tool:{call_id}"
             tool_args = tc.get("args") if isinstance(tc.get("args"), Mapping) else {}
+            if call_id in suppressed_call_ids:
+                tool_messages.append(
+                    ToolMessage(
+                        content=json.dumps(
+                            {
+                                "note": (
+                                    "This exact call already ran earlier in this turn and its "
+                                    "result is above. Do not repeat it. Continue with a "
+                                    "different step or write the final answer."
+                                )
+                            }
+                        ),
+                        tool_call_id=call_id,
+                        name=tool_name,
+                    )
+                )
+                continue
             target_tool = tool_map.get(tool_name)
             if target_tool is None:
                 _set_step_status(step_id, "failed")
@@ -662,6 +928,9 @@ def build_agent_graph(
                     )
                 result = await target_tool.ainvoke(dict(tool_args))
                 _set_step_status(step_id, "done")
+                executed_tool_keys.add(_tool_key(tool_name, tool_args))
+                if isinstance(result, Mapping):
+                    turn_tool_results.append((tool_name, result))
                 writer(
                     {
                         "kind": "tool_output",
@@ -718,6 +987,47 @@ def build_agent_graph(
             "pending_telemetry": None,
         }
 
+    async def playbook_node(state: AgentState) -> dict[str, Any]:
+        """Issue the starter playbook's fixed tool call without asking a model."""
+        assert active_playbook is not None
+        writer = get_stream_writer()
+        writer({"kind": "step_start"})
+        _seconds_left()
+        tool_name, tool_args = resolve_playbook_tool_call(active_playbook, derived_state)
+        call_id = f"pb_{uuid4().hex[:12]}"
+        progress_steps[:] = [
+            {
+                "id": f"tool:{call_id}",
+                "title": _TOOL_STEP_TITLES.get(tool_name, tool_name),
+                "status": "pending",
+            },
+            {
+                "id": "synthesize",
+                "title": "Summarize findings & next steps",
+                "status": "pending",
+            },
+        ]
+        writer(
+            {
+                "kind": "tool_input",
+                "toolCallId": call_id,
+                "toolName": tool_name,
+                "input": tool_args,
+            }
+        )
+        return {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": tool_name, "args": tool_args, "id": call_id, "type": "tool_call"}
+                    ],
+                )
+            ],
+            "model_calls": state["model_calls"],
+            "pending_telemetry": None,
+        }
+
     async def limit_reached_node(state: AgentState) -> dict[str, Any]:
         writer = get_stream_writer()
         writer(
@@ -743,7 +1053,12 @@ def build_agent_graph(
     workflow.add_node("model", model_node)
     workflow.add_node("tools", tools_node)
     workflow.add_node("limit_reached", limit_reached_node)
-    workflow.add_edge(START, "model")
+    if active_playbook is not None:
+        workflow.add_node("playbook", playbook_node)
+        workflow.add_edge(START, "playbook")
+        workflow.add_edge("playbook", "tools")
+    else:
+        workflow.add_edge(START, "model")
     workflow.add_conditional_edges("model", route_after_model)
     workflow.add_conditional_edges("tools", route_after_tools)
     workflow.add_edge("limit_reached", END)

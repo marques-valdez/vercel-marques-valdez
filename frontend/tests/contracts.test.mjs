@@ -2670,3 +2670,91 @@ test('portfolio plan bars share one scale and a plan is applied through a single
   assert.equal(handlerSource.includes('appendTwinMutations(plan.mutations)'), true);
   assert.equal(handlerSource.includes('undoSnapshot: prevSnapshot'), true);
 });
+
+test('playbook clicks send the playbook ID and title; X-Ray telemetry labels fast-path and fallback turns', () => {
+  const React = requireFromFrontend('react');
+  const ReactDOMServer = requireFromFrontend('react-dom/server');
+  const { TelemetryStrip } = loadTsModule('components/TelemetryStrip.tsx');
+  const { TrendSparkline } = loadTsModule('components/charts.tsx');
+
+  const source = fs.readFileSync(
+    path.join(frontendRoot, 'components/WorkspaceClient.tsx'),
+    'utf8',
+  );
+  const start = source.indexOf('const handleSelectPlaybook');
+  const end = source.indexOf('const handleComposerChange');
+  const handler = source.slice(start, end);
+  assert.equal(handler.includes('{ text: playbook.title }'), true);
+  assert.equal(handler.includes('playbookId: playbook.id'), true);
+  assert.equal(handler.includes('playbook.prompt'), false);
+  assert.equal(source.includes('playbookId: resolvedPlaybookId'), true);
+  assert.equal(source.includes("title: 'SUMMARY DID NOT FINISH'"), true);
+
+  const base = {
+    tier: 'reasoning',
+    routedBy: 'card',
+    primaryModel: 'free/model-a',
+    servedModel: 'free/model-a',
+    failover: 'none',
+    inputTokens: 100,
+    cachedTokens: 0,
+    outputTokens: 20,
+    costUsd: 0,
+    baselineCostUsd: 0,
+    latencyMs: 900,
+  };
+  const modelHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(TelemetryStrip, {
+      entries: [{ ...base, toolChosenBy: 'model', summarySource: 'model' }],
+    }),
+  );
+  assert.equal(modelHtml.includes('telemetry-tool-chosen-by'), false);
+  assert.equal(modelHtml.includes('telemetry-fallback-summary-badge'), false);
+
+  const fallbackHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(TelemetryStrip, {
+      entries: [
+        {
+          ...base,
+          toolChosenBy: 'playbook',
+          summarySource: 'fallback',
+          modelFailure: 'credits',
+          servedModel: 'none (summary written by code)',
+        },
+      ],
+    }),
+  );
+  assert.equal(fallbackHtml.includes('tool chosen by: playbook'), true);
+  assert.equal(fallbackHtml.includes('Summary written by code · model credits'), true);
+
+  const retryHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(TelemetryStrip, {
+      entries: [{ ...base, failover: 'retry', servedModel: 'free/model-b' }],
+    }),
+  );
+  assert.equal(retryHtml.includes('First model failed · app-level retry → free/model-b'), true);
+  assert.equal(retryHtml.includes('HTTP 503'), false);
+
+  const points = Array.from({ length: 30 }, (_, idx) => ({
+    date: `2026-11-${String((idx % 28) + 1).padStart(2, '0')}`,
+    spend: 100,
+    pipelineValue: 100 + idx,
+    roas: 1 + idx / 100,
+  }));
+  const sparkHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(TrendSparkline, {
+      series: {
+        channelId: 'linkedin_ads',
+        channel: 'LinkedIn Ads',
+        firstWindowRoas: 0.81,
+        lastWindowRoas: 1.32,
+        deltaPct: 63,
+        points,
+      },
+      color: '#000',
+    }),
+  );
+  assert.equal(sparkHtml.includes('7d ROAS vs 30d ago'), true);
+  assert.equal(sparkHtml.includes('0.81x → 1.32x'), true);
+  assert.equal(sparkHtml.includes('>+63.0%<'), false);
+});

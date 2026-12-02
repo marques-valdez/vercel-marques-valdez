@@ -957,7 +957,7 @@ export function TrendSparkline({
         <span className="trend-sparkline-caption">
           {isHovering
             ? formatShortIsoDate(activeCoord.point.date)
-            : `${series.points.length}d ROAS trend`}
+            : `7d ROAS vs ${series.points.length}d ago`}
         </span>
         {isHovering ? (
           <strong className="trend-sparkline-hover-val">
@@ -972,12 +972,12 @@ export function TrendSparkline({
                   ? 'trend-delta-down'
                   : 'trend-delta-flat'
             }`}
-            title={`First 7 days ${series.firstWindowRoas.toFixed(2)}x vs last 7 days ${series.lastWindowRoas.toFixed(2)}x`}
+            title={`ROAS over the first 7 days of this window was ${series.firstWindowRoas.toFixed(2)}x; over the last 7 days it was ${series.lastWindowRoas.toFixed(2)}x (${deltaText}).`}
           >
             <span aria-hidden="true">
               {deltaPositive ? '↗' : deltaNegative ? '↘' : '→'}
             </span>
-            <span>{deltaText}</span>
+            <span>{`${series.firstWindowRoas.toFixed(2)}x → ${series.lastWindowRoas.toFixed(2)}x`}</span>
           </span>
         )}
       </div>

@@ -758,6 +758,10 @@ export function ReallocationCard({
       </div>
 
       {effectiveOutput.simulation ? (
+        <details className="technical-drawer forecast-drawer" data-testid="reallocation-forecast-drawer">
+        <summary>
+          {`30-day forecast: ${formatSignedCurrency(effectiveOutput.simulation.incrementalPipelineP50)} expected pipeline · ${Math.round(effectiveOutput.simulation.probabilityOfPositiveLiftPct)}% chance of positive lift${simUpdating ? ' (updating…)' : ''}`}
+        </summary>
         <div
           className={`forecast-band tabular-nums${simUpdating ? ' forecast-band-updating' : ''}`}
           data-testid="reallocation-forecast-band"
@@ -815,6 +819,7 @@ export function ReallocationCard({
             </p>
           ) : null}
         </div>
+        </details>
       ) : null}
 
       {onApplyPlan ? (

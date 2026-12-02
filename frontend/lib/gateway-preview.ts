@@ -28,16 +28,18 @@ export interface EnterpriseCounterfactual {
   savingsPct: number;
 }
 
+// Mirrors DEFAULT_FAST_MODELS / DEFAULT_REASONING_MODELS in backend/app/router.py.
+// Used only until GET /api/agent/health returns the live, catalog-checked lists.
 const DEFAULT_PREVIEW_FAST = [
   'nvidia/nemotron-3.5-lightning-free',
-  'reflection/beam-free',
+  'recursive/flint-v1.0',
   'stealth/glyph-cluster',
 ];
 
 const DEFAULT_PREVIEW_REASONING = [
-  'reflection/beam-free',
-  'humansand/ampersand-v0.1',
+  'nvidia/nemotron-3.5-lightning-free',
   'recursive/flint-v1.0',
+  'stealth/glyph-cluster',
 ];
 
 // Reference paid-tier rates (per token USD) matching backend/app/pricing.py
